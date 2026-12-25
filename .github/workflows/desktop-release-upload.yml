@@ -1,0 +1,106 @@
+name: Upload Amber desktop assets
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: JSON manifest from the desktop publisher
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release-upload
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    if: github.repository == 'sumi856/Amber' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Verify OSS files and attach to the existing release
+        env:
+          BATCH: ${{ inputs.batch }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          node <<'NODE'
+          'use strict';
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const { pipeline } = require('node:stream/promises');
+          const { Transform } = require('node:stream');
+
+          function report(host, name, size, start) {
+            const seconds = Math.max(0.001, (performance.now() - start) / 1000);
+            console.log(host, name, size, 'bytes', seconds.toFixed(2), 's', (size / 1e6 / seconds).toFixed(2), 'MB/s');
+          }
+
+          async function upload() {
+            const { id, tag, nonce, files } = JSON.parse(process.env.BATCH);
+            if (!Number.isSafeInteger(id) || id < 1 || typeof tag !== 'string' ||
+                !/^app-v\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?$/.test(tag) ||
+                typeof nonce !== 'string' || !/^[a-f0-9]{32}$/.test(nonce) ||
+                !Array.isArray(files) || !files.length) throw Error('Invalid batch');
+            const base = 'Amber-' + tag.slice(5);
+            const win = base + '-win-x64';
+            const mac = base + '-mac-arm64';
+            const allowed = new Set([
+              win + '.zip', win + '.zip.sha256', win + '-Setup.exe', win + '-Setup.exe.sha256',
+              win + '-Setup.exe.blockmap', 'latest.yml', mac + '-Setup.dmg', mac + '-Setup.dmg.sha256',
+              mac + '-update.zip', mac + '-update.zip.blockmap', 'latest-mac.yml',
+            ]);
+            for (const { name, size, digest } of files) {
+              if (!allowed.delete(name) || !Number.isSafeInteger(size) || size < 1 || size >= 2 ** 31 ||
+                  typeof digest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(digest)) throw Error('Invalid asset');
+            }
+
+            const route = '/repos/sumi856/Amber/releases/' + id;
+            const headers = { Authorization: 'Bearer ' + process.env.GH_TOKEN, 'X-GitHub-Api-Version': '2026-03-10' };
+            const response = await fetch('https://api.github.com' + route, {
+              headers, redirect: 'error', signal: AbortSignal.timeout(30000),
+            });
+            if (!response.ok) throw Error('Release lookup HTTP ' + response.status);
+            const release = await response.json();
+            if (release.id !== id || release.tag_name !== tag || release.immutable) throw Error('Wrong or immutable release');
+            for (const { name } of files) {
+              if (release.assets.some(a => a.name === name)) throw Error('Already exists: ' + name);
+            }
+
+            // No GitHub headers on OSS requests. Validate the entire batch before the first upload.
+            for (const { name, size, digest } of files) {
+              const start = performance.now();
+              const source = 'https://sumi856.oss-cn-shanghai.aliyuncs.com/amber/_relay/' + nonce + '/' + name;
+              const data = await fetch(source, { redirect: 'error', signal: AbortSignal.timeout(600000) });
+              if (data.status !== 200 || Number(data.headers.get('content-length')) !== size) throw Error('OSS metadata: ' + name);
+              let bytes = 0;
+              const hash = crypto.createHash('sha256');
+              await pipeline(data.body, new Transform({
+                transform(chunk, encoding, done) {
+                  bytes += chunk.length;
+                  if (bytes > size) return done(Error('Too large: ' + name));
+                  hash.update(chunk);
+                  done(null, chunk);
+                },
+              }), fs.createWriteStream(name, { flags: 'wx' }));
+              if (bytes !== size || 'sha256:' + hash.digest('hex') !== digest) throw Error('OSS digest: ' + name);
+              report('OSS', name, size, start);
+            }
+            for (const { name, size, digest } of files) {
+              const start = performance.now();
+              const result = await fetch('https://uploads.github.com' + route + '/assets?name=' + encodeURIComponent(name), {
+                method: 'POST', headers: { ...headers, 'Content-Type': 'application/octet-stream' },
+                body: await fs.openAsBlob(name), redirect: 'error', signal: AbortSignal.timeout(600000),
+              });
+              if (!result.ok) throw Error('Upload HTTP ' + result.status + ': ' + name);
+              const asset = await result.json();
+              if (asset.name !== name || asset.state !== 'uploaded' || asset.size !== size || asset.digest !== digest) {
+                throw Error('GitHub mismatch: ' + name);
+              }
+              report('GitHub', name, size, start);
+            }
+          }
+          upload().catch(error => { console.error(error.message); process.exitCode = 1; });
+          NODE
